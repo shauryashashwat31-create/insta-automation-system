@@ -1,3 +1,4 @@
+
 import { z } from "zod";
 
 export const STORY_CATEGORIES = [
@@ -97,48 +98,155 @@ const StoryBundleSchema = z.object({
   scenes: z.array(SceneSchema).min(4).max(14),
 });
 
-async function callGeminiJson(prompt: string): Promise<{ parsed: unknown; costUsd: number }> {
+async function callGeminiJson(
+  prompt: string
+): Promise<{ parsed: unknown; costUsd: number }> {
   const apiKey = process.env.GEMINI_API_KEY;
+
   if (!apiKey) {
-    throw new Error("GEMINI_API_KEY is not configured in server environment variables.");
+    throw new Error(
+      "GEMINI_API_KEY is not configured in server environment variables."
+    );
   }
 
-  const model = process.env.GEMINI_MODEL || "gemini-3-flash-preview";
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
-    apiKey
-  )}`;
+  const primaryModel =
+    process.env.GEMINI_MODEL || "gemini-3-flash-preview";
 
-  const response = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ role: "user", parts: [{ text: prompt }] }],
-      generationConfig: {
-        temperature: 0.85,
-        responseMimeType: "application/json",
-      },
-    }),
-  });
+  const fallbackModel =
+    process.env.GEMINI_FALLBACK_MODEL || "gemini-3.5-flash-lite";
 
-  if (!response.ok) {
-    const errText = await response.text();
-    throw new Error(`Gemini API error (${response.status}): ${errText}`);
+  const models = [...new Set([primaryModel, fallbackModel])];
+
+  let lastError = "Unknown Gemini error";
+
+  for (const model of models) {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const endpoint =
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+
+        const response = await fetch(endpoint, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            contents: [
+              {
+                role: "user",
+                parts: [{ text: prompt }],
+              },
+            ],
+            generationConfig: {
+              temperature: 0.85,
+              responseMimeType: "application/json",
+            },
+          }),
+          signal: AbortSignal.timeout(60000),
+        });
+
+        if (!response.ok) {
+          const errText = await response.text();
+
+          lastError =
+            `Gemini model ${model} returned ${response.status}: ${errText}`;
+
+          const retryable = [
+            429,
+            500,
+            502,
+            503,
+            504,
+          ].includes(response.status);
+
+          // Model unavailable: move to fallback.
+          if (response.status === 404) {
+            break;
+          }
+
+          // Authentication, permission or invalid request errors
+          // should not be retried with another model.
+          if (!retryable) {
+            throw new Error(lastError);
+          }
+
+          // Retry temporary failures with increasing delays.
+          if (attempt < 3) {
+            await new Promise((resolve) =>
+              setTimeout(resolve, 1500 * Math.pow(2, attempt - 1))
+            );
+            continue;
+          }
+
+          // All retries exhausted: try next model.
+          break;
+        }
+
+        const data = await response.json();
+
+        const rawText =
+          data?.candidates?.[0]?.content?.parts?.[0]?.text;
+
+        if (!rawText) {
+          lastError =
+            `Gemini model ${model} returned an empty response.`;
+          break;
+        }
+
+        let parsed: unknown;
+
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          lastError =
+            `Gemini model ${model} returned invalid JSON.`;
+          break;
+        }
+
+        const inputTokens =
+          data?.usageMetadata?.promptTokenCount ?? 900;
+
+        const outputTokens =
+          data?.usageMetadata?.candidatesTokenCount ?? 1400;
+
+        const costUsd = Number(
+          (
+            inputTokens * 0.00000015 +
+            outputTokens * 0.0000006
+          ).toFixed(5)
+        );
+
+        return {
+          parsed,
+          costUsd,
+        };
+      } catch (error) {
+        lastError =
+          error instanceof Error ? error.message : String(error);
+
+        // Do not retry non-transient errors.
+        if (
+          error instanceof Error &&
+          !error.name.includes("Timeout") &&
+          !error.message.includes("fetch failed") &&
+          !error.message.includes("ECONNRESET") &&
+          !error.message.includes("ETIMEDOUT")
+        ) {
+          throw error;
+        }
+
+        if (attempt < 3) {
+          await new Promise((resolve) =>
+            setTimeout(resolve, 1500 * Math.pow(2, attempt - 1))
+          );
+        }
+      }
+    }
   }
 
-  const data = await response.json();
-  const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text;
-  if (!rawText) {
-    throw new Error("Gemini returned an empty response candidate.");
-  }
-
-  const inputTokens = data?.usageMetadata?.promptTokenCount ?? 900;
-  const outputTokens = data?.usageMetadata?.candidatesTokenCount ?? 1400;
-  const costUsd = Number(((inputTokens * 0.00000015) + (outputTokens * 0.0000006)).toFixed(5));
-
-  return {
-    parsed: JSON.parse(rawText),
-    costUsd,
-  };
+  throw new Error(
+    `All Gemini models failed. Last error: ${lastError}`
+  );
 }
 
 export async function generateStoryIdeas(params: {
@@ -192,6 +300,7 @@ Requirements:
 }`;
 
   const { parsed, costUsd } = await callGeminiJson(prompt);
+
   const schema = z.object({
     ideas: z.array(
       z.object({
@@ -205,8 +314,13 @@ Requirements:
       })
     ),
   });
+
   const validated = schema.parse(parsed);
-  return { ideas: validated.ideas, costUsd };
+
+  return {
+    ideas: validated.ideas,
+    costUsd,
+  };
 }
 
 export async function generateFullCartoonScript(params: {
@@ -220,7 +334,10 @@ export async function generateFullCartoonScript(params: {
   rejectionFeedback?: string;
   learningSummary: string;
 }): Promise<GeneratedStoryBundle> {
-  const sceneCount = Math.max(5, Math.min(10, Math.round(params.targetDurationSec / 5)));
+  const sceneCount = Math.max(
+    5,
+    Math.min(10, Math.round(params.targetDurationSec / 5))
+  );
 
   const prompt = `You are a master Animation Director & Instagram Reels Storyteller.
 Write a complete, production-ready cinematic cartoon Reel script and scene-by-scene visual storyboard.
@@ -280,7 +397,9 @@ Return ONLY valid JSON matching:
 }`;
 
   const { parsed, costUsd } = await callGeminiJson(prompt);
+
   const validated = StoryBundleSchema.parse(parsed);
+
   return {
     ...validated,
     estimated_llm_cost_usd: costUsd,
@@ -313,6 +432,11 @@ Return valid JSON matching:
 }`;
 
   const { parsed, costUsd } = await callGeminiJson(prompt);
+
   const scene = SceneSchema.parse(parsed);
-  return { scene, costUsd };
+
+  return {
+    scene,
+    costUsd,
+  };
 }
